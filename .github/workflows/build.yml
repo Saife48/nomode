@@ -1,0 +1,101 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build module
+        run: |
+          set -e
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          PL=$(ls -d $ANDROID_HOME/platforms/android-[0-9][0-9] | sort -V | tail -1)
+          D=de/robv/android/xposed
+          mkdir -p stubs/$D/callbacks src/com/example/nomode assets out/stubs out/classes out/dex
+          cat > stubs/$D/IXposedHookLoadPackage.java <<'EOF'
+          package de.robv.android.xposed;
+          public interface IXposedHookLoadPackage {
+            void handleLoadPackage(de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam p) throws Throwable;
+          }
+          EOF
+          cat > stubs/$D/callbacks/XC_LoadPackage.java <<'EOF'
+          package de.robv.android.xposed.callbacks;
+          public abstract class XC_LoadPackage {
+            public static class LoadPackageParam {
+              public String packageName;
+              public ClassLoader classLoader;
+            }
+          }
+          EOF
+          cat > stubs/$D/XC_MethodHook.java <<'EOF'
+          package de.robv.android.xposed;
+          public abstract class XC_MethodHook {
+            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {}
+            protected void afterHookedMethod(MethodHookParam param) throws Throwable {}
+            public static class MethodHookParam {
+              public Object[] args;
+              public Object thisObject;
+            }
+          }
+          EOF
+          cat > stubs/$D/XposedBridge.java <<'EOF'
+          package de.robv.android.xposed;
+          public final class XposedBridge {
+            public static java.util.Set<Object> hookAllMethods(Class<?> c, String n, XC_MethodHook cb) { return null; }
+          }
+          EOF
+          cat > src/com/example/nomode/Hook.java <<'EOF'
+          package com.example.nomode;
+          import de.robv.android.xposed.IXposedHookLoadPackage;
+          import de.robv.android.xposed.XC_MethodHook;
+          import de.robv.android.xposed.XposedBridge;
+          import de.robv.android.xposed.callbacks.XC_LoadPackage;
+          public class Hook implements IXposedHookLoadPackage {
+            public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) throws Throwable {
+              if (!"com.pes2017.recomp".equals(lp.packageName)) return;
+              XC_MethodHook h = new XC_MethodHook() {
+                protected void beforeHookedMethod(MethodHookParam p) {
+                  try {
+                    for (Object a : p.args) {
+                      if (a == null) continue;
+                      try { a.getClass().getField("preferredDisplayModeId").setInt(a, 0); } catch (Throwable t) {}
+                    }
+                  } catch (Throwable t) {}
+                }
+              };
+              String[][] targets = {
+                {"android.view.Window", "setAttributes"},
+                {"android.view.WindowManagerGlobal", "addView"},
+                {"android.view.WindowManagerGlobal", "updateViewLayout"},
+                {"android.view.ViewRootImpl", "setView"},
+                {"android.view.ViewRootImpl", "setLayoutParams"}
+              };
+              for (String[] x : targets) {
+                try { XposedBridge.hookAllMethods(Class.forName(x[0]), x[1], h); } catch (Throwable e) {}
+              }
+            }
+          }
+          EOF
+          cat > AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.nomode">
+            <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
+            <application android:label="NoModeSwitch">
+              <meta-data android:name="xposedmodule" android:value="true"/>
+              <meta-data android:name="xposeddescription" android:value="Blocks display mode switch"/>
+              <meta-data android:name="xposedminversion" android:value="82"/>
+            </application>
+          </manifest>
+          EOF
+          echo com.example.nomode.Hook > assets/xposed_init
+          javac --release 8 -d out/stubs $(find stubs -name '*.java')
+          javac --release 8 -cp out/stubs -d out/classes src/com/example/nomode/Hook.java
+          $BT/aapt2 link -o base.apk -I $PL/android.jar --manifest AndroidManifest.xml -A assets
+          $BT/d8 --release --min-api 26 --lib $PL/android.jar --output out/dex $(find out/classes -name '*.class')
+          (cd out/dex && zip -q ../../base.apk classes.dex)
+          $BT/zipalign -f 4 base.apk aligned.apk
+          keytool -genkeypair -keystore k.jks -alias a -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=nomode"
+          $BT/apksigner sign --ks k.jks --ks-pass pass:android --key-pass pass:android --out nomode.apk aligned.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nomode-apk
+          path: nomode.apk
