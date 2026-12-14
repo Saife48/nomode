@@ -51,7 +51,6 @@ jobs:
           import de.robv.android.xposed.callbacks.XC_LoadPackage;
           public class Hook implements IXposedHookLoadPackage {
             public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) throws Throwable {
-              if (!"com.pes2017.recomp".equals(lp.packageName)) return;
               XC_MethodHook h = new XC_MethodHook() {
                 protected void beforeHookedMethod(MethodHookParam p) {
                   try {
