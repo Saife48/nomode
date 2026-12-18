@@ -9,24 +9,14 @@ jobs:
           set -e
           BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
           PL=$(ls -d $ANDROID_HOME/platforms/android-[0-9][0-9] | sort -V | tail -1)
-          D=de/robv/android/xposed
-          mkdir -p stubs/$D/callbacks src/com/example/nomode assets out/stubs out/classes out/dex
-          cat > stubs/$D/IXposedHookLoadPackage.java <<'EOF'
+          mkdir -p stubs/de/robv/android/xposed/callbacks src/com/example/nomode assets out/stubs out/classes out/dex
+          cat > stubs/de/robv/android/xposed/IXposedHookLoadPackage.java <<'EOF'
           package de.robv.android.xposed;
           public interface IXposedHookLoadPackage {
             void handleLoadPackage(de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam p) throws Throwable;
           }
           EOF
-          cat > stubs/$D/callbacks/XC_LoadPackage.java <<'EOF'
-          package de.robv.android.xposed.callbacks;
-          public abstract class XC_LoadPackage {
-            public static class LoadPackageParam {
-              public String packageName;
-              public ClassLoader classLoader;
-            }
-          }
-          EOF
-          cat > stubs/$D/XC_MethodHook.java <<'EOF'
+          cat > stubs/de/robv/android/xposed/XC_MethodHook.java <<'EOF'
           package de.robv.android.xposed;
           public abstract class XC_MethodHook {
             protected void beforeHookedMethod(MethodHookParam param) throws Throwable {}
@@ -37,23 +27,75 @@ jobs:
             }
           }
           EOF
-          cat > stubs/$D/XposedBridge.java <<'EOF'
+          cat > stubs/de/robv/android/xposed/XposedBridge.java <<'EOF'
           package de.robv.android.xposed;
           public final class XposedBridge {
             public static java.util.Set<Object> hookAllMethods(Class<?> c, String n, XC_MethodHook cb) { return null; }
           }
           EOF
+          cat > stubs/de/robv/android/xposed/callbacks/XC_LoadPackage.java <<'EOF'
+          package de.robv.android.xposed.callbacks;
+          public abstract class XC_LoadPackage {
+            public static class LoadPackageParam {
+              public String packageName;
+              public ClassLoader classLoader;
+            }
+          }
+          EOF
           cat > src/com/example/nomode/Hook.java <<'EOF'
           package com.example.nomode;
+
+          import android.content.Context;
+          import android.view.View;
+          import android.view.Window;
           import de.robv.android.xposed.IXposedHookLoadPackage;
           import de.robv.android.xposed.XC_MethodHook;
           import de.robv.android.xposed.XposedBridge;
           import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
           public class Hook implements IXposedHookLoadPackage {
+            static long ts;
+            static boolean loaded;
+            static String cached;
+
+            // Reads the block list the NoModeSwitch app writes into Settings.Global.
+            // Entries: "*" = block by default, "pkg" = block, "!pkg" = allow.
+            // Setting missing (app never opened) = block, like the old behavior.
+            static boolean shouldBlock(String pkg, Context c) {
+              try {
+                if (c == null) return true;
+                long now = System.currentTimeMillis();
+                if (!loaded || now - ts > 3000) {
+                  cached = android.provider.Settings.Global.getString(c.getContentResolver(), "nomode_block");
+                  ts = now;
+                  loaded = true;
+                }
+                if (cached == null) return true;
+                boolean star = false;
+                for (String t : cached.split(",")) {
+                  t = t.trim();
+                  if (t.equals("!" + pkg)) return false;
+                  if (t.equals(pkg)) return true;
+                  if (t.equals("*")) star = true;
+                }
+                return star;
+              } catch (Throwable e) {
+                return true;
+              }
+            }
+
             public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) throws Throwable {
+              final String pkg = lp.packageName;
+              if (pkg == null || pkg.equals("android") || pkg.equals("com.example.nomode")) return;
               XC_MethodHook h = new XC_MethodHook() {
                 protected void beforeHookedMethod(MethodHookParam p) {
                   try {
+                    Context c = null;
+                    if (p.thisObject instanceof Window) c = ((Window) p.thisObject).getContext();
+                    for (Object a : p.args) {
+                      if (c == null && a instanceof View) c = ((View) a).getContext();
+                    }
+                    if (!shouldBlock(pkg, c)) return;
                     for (Object a : p.args) {
                       if (a == null) continue;
                       try { a.getClass().getField("preferredDisplayModeId").setInt(a, 0); } catch (Throwable t) {}
@@ -74,25 +116,631 @@ jobs:
             }
           }
           EOF
+          cat > src/com/example/nomode/MainActivity.java <<'EOF'
+          package com.example.nomode;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.graphics.Typeface;
+          import android.os.Bundle;
+          import android.text.Editable;
+          import android.text.InputType;
+          import android.text.TextWatcher;
+          import android.view.View;
+          import android.widget.ArrayAdapter;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.HorizontalScrollView;
+          import android.widget.LinearLayout;
+          import android.widget.ListView;
+          import android.widget.ScrollView;
+          import android.widget.Switch;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import java.io.BufferedReader;
+          import java.io.ByteArrayOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.HashSet;
+          import java.util.List;
+
+          public class MainActivity extends Activity {
+            static final String D = "/data/adb/nomode";
+            static final int[][] PRESETS = {{0, 0}, {1440, 3120}, {1080, 2340}, {960, 2080}, {900, 1950}, {720, 1560}, {540, 1170}};
+
+            interface CB { void done(String out); }
+
+            static class Prof {
+              String pkg;
+              int w, h, d;
+              boolean block;
+              Prof(String pkg, int w, int h, int d, boolean block) {
+                this.pkg = pkg; this.w = w; this.h = h; this.d = d; this.block = block;
+              }
+              String enc() {
+                return pkg + "|" + w + "|" + h + "|" + d + "|" + (block ? 1 : 0);
+              }
+              static Prof dec(String s) {
+                String[] a = s.split("\\|");
+                return new Prof(a[0], Integer.parseInt(a[1]), Integer.parseInt(a[2]), Integer.parseInt(a[3]), a[4].equals("1"));
+              }
+            }
+
+            SharedPreferences prefs;
+            LinearLayout root;
+            TextView status;
+
+            // ---------- storage ----------
+            List<Prof> load() {
+              ArrayList<Prof> l = new ArrayList<Prof>();
+              String s = prefs.getString("profs", "");
+              for (String line : s.split("\n")) {
+                if (line.trim().isEmpty()) continue;
+                try { l.add(Prof.dec(line.trim())); } catch (Exception e) {}
+              }
+              return l;
+            }
+
+            void store(List<Prof> l) {
+              StringBuilder sb = new StringBuilder();
+              for (Prof p : l) sb.append(p.enc()).append('\n');
+              prefs.edit().putString("profs", sb.toString()).apply();
+            }
+
+            Prof global() {
+              try { return Prof.dec(prefs.getString("g", "")); } catch (Exception e) { return new Prof("*", 0, 0, 0, true); }
+            }
+
+            int dpiFor(Prof p) {
+              if (p.w <= 0) return 0;
+              if (p.d > 0) return p.d;
+              int sw = prefs.getInt("sw", 447);
+              return (int) (p.w * 160f / sw);
+            }
+
+            String conf() {
+              StringBuilder sb = new StringBuilder();
+              Prof g = global();
+              sb.append("G ").append(g.w).append(' ').append(g.h).append(' ').append(dpiFor(g)).append('\n');
+              for (Prof p : load()) {
+                sb.append("P ").append(p.pkg).append(' ').append(p.w).append(' ').append(p.h).append(' ').append(dpiFor(p)).append('\n');
+              }
+              return sb.toString();
+            }
+
+            String blockList() {
+              StringBuilder sb = new StringBuilder();
+              if (global().block) sb.append('*');
+              for (Prof p : load()) {
+                if (sb.length() > 0) sb.append(',');
+                sb.append(p.block ? p.pkg : "!" + p.pkg);
+              }
+              if (sb.length() == 0) sb.append('-');
+              return sb.toString();
+            }
+
+            // ---------- root ----------
+            void root(final String script, final CB cb) {
+              new Thread(new Runnable() {
+                public void run() {
+                  String out;
+                  try {
+                    Process p = new ProcessBuilder("su").redirectErrorStream(true).start();
+                    OutputStream os = p.getOutputStream();
+                    os.write((script + "\nexit\n").getBytes("UTF-8"));
+                    os.flush();
+                    BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
+                    StringBuilder sb = new StringBuilder();
+                    String line;
+                    while ((line = r.readLine()) != null) sb.append(line).append('\n');
+                    p.waitFor();
+                    out = sb.toString();
+                  } catch (Exception e) {
+                    out = "ERR: " + e;
+                  }
+                  final String res = out;
+                  runOnUiThread(new Runnable() {
+                    public void run() { if (cb != null) cb.done(res); }
+                  });
+                }
+              }).start();
+            }
+
+            String asset(String n) throws IOException {
+              InputStream in = getAssets().open(n);
+              ByteArrayOutputStream bo = new ByteArrayOutputStream();
+              byte[] b = new byte[4096];
+              int k;
+              while ((k = in.read(b)) > 0) bo.write(b, 0, k);
+              in.close();
+              return bo.toString("UTF-8");
+            }
+
+            String stopCmd() {
+              return "if [ -f " + D + "/pid ] && grep -q watch.sh /proc/$(cat " + D + "/pid)/cmdline 2>/dev/null; then kill $(cat " + D + "/pid); fi\n";
+            }
+
+            String applyScript(boolean daemon, boolean boot) throws IOException {
+              StringBuilder s = new StringBuilder();
+              s.append("mkdir -p ").append(D).append("\n");
+              s.append("cat > ").append(D).append("/watch.sh <<'NM_EOF'\n").append(asset("watch.sh")).append("\nNM_EOF\n");
+              s.append("chmod 755 ").append(D).append("/watch.sh\n");
+              s.append("cat > ").append(D).append("/profiles.conf <<'NM_EOF'\n").append(conf()).append("NM_EOF\n");
+              s.append("settings put global nomode_block '").append(blockList()).append("'\n");
+              if (boot) {
+                s.append("rm -f /data/adb/service.d/res1080.sh\n");
+                s.append("mkdir -p /data/adb/service.d\n");
+                s.append("cat > /data/adb/service.d/nomode.sh <<'NM_EOF'\n");
+                s.append("#!/system/bin/sh\n");
+                s.append("until [ \"$(getprop sys.boot_completed)\" = \"1\" ]; do sleep 2; done\n");
+                s.append("sleep 5\n");
+                s.append("nohup sh ").append(D).append("/watch.sh >/dev/null 2>&1 </dev/null &\n");
+                s.append("NM_EOF\n");
+                s.append("chmod 755 /data/adb/service.d/nomode.sh\n");
+              } else {
+                s.append("rm -f /data/adb/service.d/nomode.sh\n");
+              }
+              if (daemon) {
+                s.append("nohup sh ").append(D).append("/watch.sh >/dev/null 2>&1 </dev/null &\n");
+              } else {
+                s.append(stopCmd());
+              }
+              return s.toString();
+            }
+
+            void applyAll() {
+              boolean d = prefs.getBoolean("dOn", false);
+              boolean b = prefs.getBoolean("bOn", false);
+              String sc;
+              try {
+                sc = applyScript(d, b);
+              } catch (IOException e) {
+                toast("Asset error: " + e);
+                return;
+              }
+              root(sc, out -> {
+                String o = out.trim();
+                toast(o.isEmpty() ? "Applied" : o);
+                refreshStatus();
+              });
+            }
+
+            void refreshStatus() {
+              final TextView st = status;
+              String cmd = "id -u; if [ -f " + D + "/pid ] && grep -q watch.sh /proc/$(cat " + D + "/pid)/cmdline 2>/dev/null; then echo running; else echo stopped; fi; wm size; wm density";
+              root(cmd, out -> {
+                String[] ln = out.trim().split("\n");
+                if (ln.length >= 2 && ln[0].trim().equals("0")) {
+                  StringBuilder sb = new StringBuilder("Root OK - service " + ln[1].trim());
+                  for (int i = 2; i < ln.length; i++) sb.append("\n").append(ln[i].trim());
+                  st.setText(sb.toString());
+                } else {
+                  st.setText("No root. Allow NoModeSwitch in KernelSU Manager, then reopen.\n" + out.trim());
+                }
+              });
+            }
+
+            void launch(final Prof p) {
+              int dpi = dpiFor(p);
+              String s = "mkdir -p " + D + "; ";
+              if (p.w <= 0) {
+                s += "wm size reset; wm density reset; echo '0 0 0' > " + D + "/last";
+              } else {
+                s += "wm size " + p.w + "x" + p.h + "; wm density " + dpi + "; echo '" + p.w + " " + p.h + " " + dpi + "' > " + D + "/last";
+              }
+              root(s + "; sleep 1", out -> {
+                Intent it = getPackageManager().getLaunchIntentForPackage(p.pkg);
+                if (it != null) startActivity(it); else toast("Can't launch " + p.pkg);
+              });
+            }
+
+            void testDetect() {
+              root("dumpsys activity activities | grep -m1 topResumedActivity=; echo ---; dumpsys window | grep -m1 mCurrentFocus=",
+                  out -> msg("Foreground detection", out.trim().isEmpty() ? "(nothing found)" : out.trim()));
+            }
+
+            void viewLog() {
+              root("tail -n 25 " + D + "/log 2>&1; echo '--- last:'; cat " + D + "/last 2>&1; echo '--- conf:'; cat " + D + "/profiles.conf 2>&1; echo '--- block list:'; settings get global nomode_block",
+                  out -> msg("Log", out.trim()));
+            }
+
+            void resetNow() {
+              prefs.edit().putBoolean("dOn", false).apply();
+              root("mkdir -p " + D + "; " + stopCmd() + "wm size reset; wm density reset; echo '0 0 0' > " + D + "/last", out -> {
+                toast("Service stopped, resolution reset");
+                render();
+                refreshStatus();
+              });
+            }
+
+            // ---------- UI helpers ----------
+            int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density + 0.5f); }
+
+            void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+
+            void msg(String t, String m) {
+              new AlertDialog.Builder(this).setTitle(t).setMessage(m).setPositiveButton("OK", null).show();
+            }
+
+            TextView tv(String s, int size, boolean bold) {
+              TextView t = new TextView(this);
+              t.setText(s);
+              t.setTextSize(size);
+              if (bold) t.setTypeface(null, Typeface.BOLD);
+              return t;
+            }
+
+            TextView hd(String s) {
+              TextView t = tv(s, 16, true);
+              t.setPadding(0, dp(18), 0, dp(4));
+              t.setTextColor(0xFF80CBC4);
+              return t;
+            }
+
+            Button btn(String s) {
+              Button b = new Button(this);
+              b.setText(s);
+              b.setAllCaps(false);
+              return b;
+            }
+
+            Switch sw(String s, boolean on) {
+              Switch w = new Switch(this);
+              w.setText(s);
+              w.setChecked(on);
+              return w;
+            }
+
+            EditText num(String hint, int v) {
+              EditText e = new EditText(this);
+              e.setHint(hint);
+              e.setInputType(InputType.TYPE_CLASS_NUMBER);
+              e.setSingleLine(true);
+              e.setText(String.valueOf(v));
+              return e;
+            }
+
+            int pi(EditText e) {
+              try { return Integer.parseInt(e.getText().toString().trim()); } catch (Exception x) { return -1; }
+            }
+
+            String label(String pkg) {
+              try {
+                PackageManager pm = getPackageManager();
+                return pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString();
+              } catch (Exception e) {
+                return pkg;
+              }
+            }
+
+            String summary(Prof p) {
+              String r = p.w <= 0 ? "Native resolution" : p.w + "x" + p.h + " @ " + dpiFor(p) + "dpi" + (p.d > 0 ? "" : " (auto)");
+              return r + " | mode switch " + (p.block ? "blocked" : "allowed");
+            }
+
+            // ---------- screens ----------
+            @Override
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              prefs = getSharedPreferences("cfg", MODE_PRIVATE);
+              ScrollView sv = new ScrollView(this);
+              root = new LinearLayout(this);
+              root.setOrientation(LinearLayout.VERTICAL);
+              root.setPadding(dp(16), dp(24), dp(16), dp(24));
+              sv.addView(root);
+              setContentView(sv);
+              render();
+            }
+
+            @Override
+            protected void onResume() {
+              super.onResume();
+              refreshStatus();
+            }
+
+            void render() {
+              root.removeAllViews();
+              root.addView(tv("NoModeSwitch", 26, true));
+              status = tv("Checking root...", 13, false);
+              root.addView(status);
+
+              root.addView(hd("Service"));
+              Switch sd = sw("Per-app resolution service", prefs.getBoolean("dOn", false));
+              sd.setOnCheckedChangeListener((v, on) -> {
+                prefs.edit().putBoolean("dOn", on).apply();
+                applyAll();
+              });
+              root.addView(sd);
+              Switch sb = sw("Start service at boot", prefs.getBoolean("bOn", false));
+              sb.setOnCheckedChangeListener((v, on) -> {
+                prefs.edit().putBoolean("bOn", on).apply();
+                applyAll();
+              });
+              root.addView(sb);
+              LinearLayout r1 = new LinearLayout(this);
+              Button b1 = btn("Test detection");
+              b1.setOnClickListener(v -> testDetect());
+              Button b2 = btn("Log");
+              b2.setOnClickListener(v -> viewLog());
+              Button b3 = btn("Stop + reset");
+              b3.setOnClickListener(v -> resetNow());
+              r1.addView(b1);
+              r1.addView(b2);
+              r1.addView(b3);
+              root.addView(r1);
+
+              root.addView(hd("Global profile"));
+              Prof g = global();
+              root.addView(tv("Used when the app in front has no profile below.\n" + summary(g), 14, false));
+              Button ge = btn("Edit global");
+              ge.setOnClickListener(v -> editor(null));
+              root.addView(ge);
+
+              root.addView(hd("App profiles"));
+              Button add = btn("+ Add app");
+              add.setOnClickListener(v -> pickApp());
+              root.addView(add);
+              for (final Prof p : load()) {
+                View line = new View(this);
+                line.setBackgroundColor(0x33FFFFFF);
+                root.addView(line, new LinearLayout.LayoutParams(-1, 1));
+                TextView name = tv(label(p.pkg), 17, true);
+                name.setPadding(0, dp(10), 0, 0);
+                root.addView(name);
+                root.addView(tv(p.pkg + "\n" + summary(p), 12, false));
+                LinearLayout rb = new LinearLayout(this);
+                Button e = btn("Edit");
+                e.setOnClickListener(v -> editor(p.pkg));
+                Button l = btn("Launch");
+                l.setOnClickListener(v -> launch(p));
+                rb.addView(e);
+                rb.addView(l);
+                root.addView(rb);
+              }
+            }
+
+            void pickApp() {
+              PackageManager pm = getPackageManager();
+              Intent q = new Intent(Intent.ACTION_MAIN);
+              q.addCategory(Intent.CATEGORY_LAUNCHER);
+              final ArrayList<String[]> apps = new ArrayList<String[]>();
+              HashSet<String> seen = new HashSet<String>();
+              for (ResolveInfo ri : pm.queryIntentActivities(q, 0)) {
+                String pk = ri.activityInfo.packageName;
+                if (!seen.add(pk)) continue;
+                apps.add(new String[] {ri.loadLabel(pm).toString(), pk});
+              }
+              Collections.sort(apps, (x, y) -> x[0].compareToIgnoreCase(y[0]));
+
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              final EditText search = new EditText(this);
+              search.setHint("Search");
+              search.setSingleLine(true);
+              final ListView lv = new ListView(this);
+              box.addView(search);
+              box.addView(lv, new LinearLayout.LayoutParams(-1, dp(380)));
+              final ArrayAdapter<String> ad = new ArrayAdapter<String>(this, android.R.layout.simple_list_item_1);
+              lv.setAdapter(ad);
+              final ArrayList<String[]> shown = new ArrayList<String[]>();
+              final Runnable fill = new Runnable() {
+                public void run() {
+                  String f = search.getText().toString().toLowerCase();
+                  shown.clear();
+                  ad.clear();
+                  for (String[] a : apps) {
+                    if (f.isEmpty() || a[0].toLowerCase().contains(f) || a[1].toLowerCase().contains(f)) {
+                      shown.add(a);
+                      ad.add(a[0] + "\n" + a[1]);
+                    }
+                  }
+                  ad.notifyDataSetChanged();
+                }
+              };
+              fill.run();
+              search.addTextChangedListener(new TextWatcher() {
+                public void beforeTextChanged(CharSequence s, int st, int c, int a) {}
+                public void onTextChanged(CharSequence s, int st, int b, int c) { fill.run(); }
+                public void afterTextChanged(Editable e) {}
+              });
+              final AlertDialog dlg = new AlertDialog.Builder(this).setTitle("Pick an app").setView(box).setNegativeButton("Cancel", null).create();
+              lv.setOnItemClickListener((parent, view, pos, id) -> {
+                dlg.dismiss();
+                editor(shown.get(pos)[1]);
+              });
+              dlg.show();
+            }
+
+            void editor(final String pkg) {
+              final boolean isG = (pkg == null);
+              Prof found = null;
+              if (isG) {
+                found = global();
+              } else {
+                for (Prof q : load()) if (q.pkg.equals(pkg)) found = q;
+              }
+              final boolean isNew = (found == null);
+              final Prof c = isNew ? new Prof(pkg, 1080, 2340, 0, true) : found;
+
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(dp(20), dp(8), dp(20), 0);
+              box.addView(tv("Size in portrait numbers, e.g. 1080 x 2340. Native = 0 x 0.", 12, false));
+              final EditText ew = num("Width", c.w);
+              final EditText eh = num("Height", c.h);
+              final EditText ed = num("Density (0 = auto)", c.d);
+              HorizontalScrollView hs = new HorizontalScrollView(this);
+              LinearLayout pr = new LinearLayout(this);
+              for (final int[] pp : PRESETS) {
+                Button pb = btn(pp[0] == 0 ? "Native" : pp[0] + "x" + pp[1]);
+                pb.setOnClickListener(v -> {
+                  ew.setText(String.valueOf(pp[0]));
+                  eh.setText(String.valueOf(pp[1]));
+                });
+                pr.addView(pb);
+              }
+              hs.addView(pr);
+              box.addView(hs);
+              LinearLayout wh = new LinearLayout(this);
+              wh.addView(ew, new LinearLayout.LayoutParams(0, -2, 1f));
+              wh.addView(eh, new LinearLayout.LayoutParams(0, -2, 1f));
+              box.addView(wh);
+              box.addView(ed);
+              final Switch sbk = sw("Block display-mode switch (needs LSPosed scope)", c.block);
+              box.addView(sbk);
+              final EditText esw = num("Smallest width dp", prefs.getInt("sw", 447));
+              if (isG) {
+                box.addView(tv("Auto density keeps this smallest width (dp):", 12, false));
+                box.addView(esw);
+              }
+              ScrollView sv = new ScrollView(this);
+              sv.addView(box);
+
+              AlertDialog.Builder bd = new AlertDialog.Builder(this).setTitle(isG ? "Global profile" : label(pkg)).setView(sv);
+              bd.setPositiveButton("Save", (dlg, which) -> {
+                int w = pi(ew);
+                int h = pi(eh);
+                int d = pi(ed);
+                if (d < 0) d = 0;
+                boolean okSize = (w == 0 && h == 0) || (w >= 200 && h >= 200 && w <= 10000 && h <= 10000);
+                if (!okSize) {
+                  toast("Invalid size");
+                  return;
+                }
+                if (isG) {
+                  int s = pi(esw);
+                  if (s >= 200 && s <= 1000) prefs.edit().putInt("sw", s).apply();
+                  prefs.edit().putString("g", new Prof("*", w, h, d, sbk.isChecked()).enc()).apply();
+                } else {
+                  ArrayList<Prof> l = new ArrayList<Prof>(load());
+                  boolean rep = false;
+                  for (int i = 0; i < l.size(); i++) {
+                    if (l.get(i).pkg.equals(pkg)) {
+                      l.set(i, new Prof(pkg, w, h, d, sbk.isChecked()));
+                      rep = true;
+                    }
+                  }
+                  if (!rep) l.add(new Prof(pkg, w, h, d, sbk.isChecked()));
+                  store(l);
+                }
+                render();
+                applyAll();
+              });
+              if (!isG && !isNew) {
+                bd.setNeutralButton("Delete", (dlg, which) -> {
+                  ArrayList<Prof> l = new ArrayList<Prof>(load());
+                  for (int i = l.size() - 1; i >= 0; i--) if (l.get(i).pkg.equals(pkg)) l.remove(i);
+                  store(l);
+                  render();
+                  applyAll();
+                });
+              }
+              bd.setNegativeButton("Cancel", null);
+              bd.show();
+            }
+          }
+          EOF
           cat > AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.nomode">
             <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
-            <application android:label="NoModeSwitch">
+            <queries>
+              <intent>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+              </intent>
+            </queries>
+            <application android:label="NoModeSwitch" android:theme="@android:style/Theme.DeviceDefault">
               <meta-data android:name="xposedmodule" android:value="true"/>
-              <meta-data android:name="xposeddescription" android:value="Blocks display mode switch"/>
+              <meta-data android:name="xposeddescription" android:value="Per-app resolution and display mode control"/>
               <meta-data android:name="xposedminversion" android:value="82"/>
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
             </application>
           </manifest>
           EOF
-          echo com.example.nomode.Hook > assets/xposed_init
+          cat > assets/watch.sh <<'EOF'
+          #!/system/bin/sh
+          # NoModeSwitch resolution daemon: applies per-app wm size/density profiles
+          D=${NOMODE_DIR:-/data/adb/nomode}
+          SLP=${NOMODE_SLEEP:-2}
+          CONF=$D/profiles.conf
+          LOG=$D/log
+          mkdir -p $D
+
+          if [ -f $D/pid ]; then
+            old=$(cat $D/pid)
+            if [ -n "$old" ] && [ "$old" != "$$" ] && grep -q watch.sh /proc/$old/cmdline 2>/dev/null; then
+              kill $old 2>/dev/null
+            fi
+          fi
+          echo $$ > $D/pid
+          if [ -f $LOG ]; then tail -n 100 $LOG > $LOG.t && mv $LOG.t $LOG; fi
+
+          fg_pkg() {
+            l=$(dumpsys activity activities 2>/dev/null | grep -m1 "topResumedActivity=")
+            if [ -z "$l" ]; then l=$(dumpsys window 2>/dev/null | grep -m1 "mCurrentFocus="); fi
+            echo "$l" | sed -n 's/.* u[0-9]* \([A-Za-z0-9_.]*\)\/.*/\1/p'
+          }
+
+          want_for() {
+            w=""
+            g=""
+            while read t a b c d; do
+              if [ "$t" = "G" ]; then g="$a $b $c"; fi
+              if [ "$t" = "P" ] && [ "$a" = "$1" ]; then w="$b $c $d"; break; fi
+            done < $CONF
+            if [ -z "$w" ]; then w="$g"; fi
+            if [ -z "$w" ]; then w="0 0 0"; fi
+          }
+
+          apply() {
+            if [ "$1" = "0" ]; then
+              wm size reset
+              wm density reset
+            else
+              wm size ${1}x${2}
+              wm density $3
+            fi
+          }
+
+          while true; do
+            fg=$(fg_pkg)
+            if [ -n "$fg" ] && [ -f $CONF ]; then
+              want_for "$fg"
+              last=$(cat $D/last 2>/dev/null)
+              if [ "$w" != "$last" ]; then
+                echo "$(date +%T) $fg -> $w" >> $LOG
+                apply $w
+                echo "$w" > $D/last
+              fi
+            fi
+            sleep $SLP
+          done
+          EOF
+          cat > assets/xposed_init <<'EOF'
+          com.example.nomode.Hook
+          EOF
           javac --release 8 -d out/stubs $(find stubs -name '*.java')
-          javac --release 8 -cp out/stubs -d out/classes src/com/example/nomode/Hook.java
-          $BT/aapt2 link -o base.apk -I $PL/android.jar --manifest AndroidManifest.xml -A assets
-          $BT/d8 --release --min-api 26 --lib $PL/android.jar --output out/dex $(find out/classes -name '*.class')
+          jar cf stubs.jar -C out/stubs .
+          javac --release 8 -cp out/stubs:$PL/android.jar -d out/classes src/com/example/nomode/*.java
+          $BT/aapt2 link -o base.apk -I $PL/android.jar --manifest AndroidManifest.xml -A assets --version-code $GITHUB_RUN_NUMBER --version-name 2.$GITHUB_RUN_NUMBER
+          $BT/d8 --release --min-api 26 --lib $PL/android.jar --classpath stubs.jar --output out/dex $(find out/classes -name '*.class')
           (cd out/dex && zip -q ../../base.apk classes.dex)
           $BT/zipalign -f 4 base.apk aligned.apk
-          keytool -genkeypair -keystore k.jks -alias a -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=nomode"
+          echo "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" | base64 -d > k.jks
           $BT/apksigner sign --ks k.jks --ks-pass pass:android --key-pass pass:android --out nomode.apk aligned.apk
       - uses: actions/upload-artifact@v4
         with:
